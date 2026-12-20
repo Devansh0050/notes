@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   CheckSquare,
+  Cloud,
   FileText,
   Info,
   LayoutGrid,
   List as ListIcon,
+  Loader2,
   RotateCcw,
   StickyNote,
   Upload,
   Wand2,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { AuthGate } from './components/AuthGate';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ImportKeepModal } from './components/ImportKeepModal';
 import { NoteCard } from './components/NoteCard';
@@ -20,6 +25,32 @@ import { NoteEditorModal } from './components/NoteEditorModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { WatchListView } from './components/WatchListView';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  auth,
+  isQuotaExceededError,
+  signInWithGoogle,
+  signOutUser,
+  testFirestoreConnection,
+} from './lib/firebase';
+import {
+  addCloudNoteItems,
+  createCloudNote,
+  deleteCloudNote,
+  deleteCloudNoteItems,
+  ensureUserProfile,
+  fetchNoteItems,
+  migrateLocalNotesToCloud,
+  replaceCloudNoteFormatAndItems,
+  subscribeToNoteItems,
+  subscribeToNotes,
+  toggleCloudNoteItem,
+  updateCloudNoteAiSummary,
+  updateCloudNoteItem,
+  updateCloudNoteMetadata,
+  updateCloudNoteStatus,
+  updateUserPreferences,
+} from './services/firestoreService';
 import type {
   AiAssistContext,
   AiAssistResponse,
@@ -27,29 +58,23 @@ import type {
   AiMode,
   Note,
   NoteFormat,
+  NoteListItem,
+  UserProfile,
   WorkspaceView,
 } from './types/notes';
 import { exportNotesAsJson } from './utils/keepImport';
 import {
-  convertNoteFormat,
   copyTextToClipboard,
   createId,
   formatNoteForKeep,
   isWatchListNote,
+  listItemsToText,
   mergeUniqueListItems,
   noteHasSearchMatch,
+  textToListItems,
   toListItems,
 } from './utils/noteHelpers';
-import {
-  loadCustomLabels,
-  loadLayoutMode,
-  loadNotes,
-  loadNoticeDismissed,
-  saveCustomLabels,
-  saveLayoutMode,
-  saveNotes,
-  saveNoticeDismissed,
-} from './utils/storage';
+import { loadNotes, saveNotes } from './utils/storage';
 
 interface ConfirmState {
   title: string;
@@ -63,6 +88,10 @@ interface ToastState {
   id: string;
   message: string;
   canUndo?: boolean;
+}
+
+interface UndoAction {
+  run: () => Promise<void>;
 }
 
 const EMPTY_STARTERS = [
@@ -100,14 +129,44 @@ const EMPTY_STARTERS = [
   },
 ];
 
+function extractReadableError(err: unknown): string {
+  if (isQuotaExceededError(err)) {
+    return 'Daily cloud quota reached. Changes will resume when quota resets at midnight Pacific.';
+  }
+  if (err instanceof Error) {
+    try {
+      const parsed = JSON.parse(err.message) as { error?: string };
+      if (typeof parsed.error === 'string') return parsed.error;
+    } catch {
+      // ignore
+    }
+    return err.message;
+  }
+  return 'Could not sync with cloud storage.';
+}
+
 export default function App() {
-  const [notes, setNotes] = useState<Note[]>(() => loadNotes());
-  const [customLabels, setCustomLabels] = useState<string[]>(() => loadCustomLabels());
-  const [noticeDismissed, setNoticeDismissed] = useState<boolean>(() => loadNoticeDismissed());
-  const [layoutMode, setLayoutMode] = useState<'grid' | 'list'>(() => loadLayoutMode());
+  const isOnline = useOnlineStatus();
+
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [itemsByNoteId, setItemsByNoteId] = useState<Record<string, NoteListItem[]>>({});
+  const [loadedItemNoteIds, setLoadedItemNoteIds] = useState<Set<string>>(new Set());
+  const [loadingNotes, setLoadingNotes] = useState(true);
+  const [loadingItemsFor, setLoadingItemsFor] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
+  const [pendingLocalNotes, setPendingLocalNotes] = useState<Note[]>(() => loadNotes());
+  const [isMigrating, setIsMigrating] = useState(false);
 
   const [activeView, setActiveView] = useState<WorkspaceView>('notes');
   const [activeLabel, setActiveLabel] = useState<string | null>(null);
+  const [activeWatchListId, setActiveWatchListId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -120,16 +179,8 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
-  const undoSnapshotRef = useRef<Note[] | null>(null);
+  const undoActionRef = useRef<UndoAction | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    saveNotes(notes);
-  }, [notes]);
-
-  useEffect(() => {
-    saveCustomLabels(customLabels);
-  }, [customLabels]);
 
   const showToast = useCallback((message: string, canUndo = false) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -139,49 +190,239 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const handleUndo = useCallback(() => {
-    if (!undoSnapshotRef.current) return;
-    setNotes(undoSnapshotRef.current);
-    undoSnapshotRef.current = null;
-    showToast('Change undone.');
-  }, [showToast]);
+  const reportError = useCallback(
+    (err: unknown) => {
+      console.error(err);
+      showToast(extractReadableError(err));
+    },
+    [showToast],
+  );
 
-  const mutateWithUndo = useCallback((updater: (prev: Note[]) => Note[]) => {
-    setNotes((prev) => {
-      undoSnapshotRef.current = prev;
-      return updater(prev);
+  // Startup connection check + Auth listener
+  useEffect(() => {
+    void testFirestoreConnection();
+
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setCloudError(null);
+      if (!nextUser) {
+        setUserProfile(null);
+        setNotes([]);
+        setItemsByNoteId({});
+        setLoadedItemNoteIds(new Set());
+        setLoadingNotes(false);
+        setAuthReady(true);
+        return;
+      }
+
+      setLoadingNotes(true);
+      try {
+        const profile = await ensureUserProfile(nextUser);
+        setUserProfile(profile);
+      } catch (err) {
+        console.error('Failed to load user profile:', err);
+        setCloudError(extractReadableError(err));
+      } finally {
+        setAuthReady(true);
+      }
     });
+
+    return unsubscribe;
   }, []);
+
+  // Subscribe to cloud notes for the authenticated user
+  const uid = user?.uid ?? null;
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    setLoadingNotes(true);
+    const unsubscribe = subscribeToNotes(
+      uid,
+      (cloudNotes) => {
+        setNotes(cloudNotes);
+        setLoadingNotes(false);
+        setCloudError(null);
+      },
+      (err) => {
+        setLoadingNotes(false);
+        setCloudError(extractReadableError(err));
+      },
+    );
+    return unsubscribe;
+  }, [authReady, uid]);
+
+  // Merge subcollection items into notes when loaded
+  const hydratedNotes = useMemo(() => {
+    return notes.map((note) => {
+      if (note.format === 'text') return { ...note, items: [], itemsLoaded: true };
+      const loaded = loadedItemNoteIds.has(note.id);
+      if (loaded) {
+        return {
+          ...note,
+          items: itemsByNoteId[note.id] ?? [],
+          itemsLoaded: true,
+        };
+      }
+      return {
+        ...note,
+        items: note.previewItems ?? note.items,
+        itemsLoaded: false,
+      };
+    });
+  }, [notes, itemsByNoteId, loadedItemNoteIds]);
+
+  const activeNotes = useMemo(() => hydratedNotes.filter((n) => !n.archived), [hydratedNotes]);
+  const watchListNotes = useMemo(() => activeNotes.filter(isWatchListNote), [activeNotes]);
+
+  // Determine which single note's subcollection items should stay live-synced
+  const focusedItemNoteId = useMemo(() => {
+    if (editingNoteId) {
+      const target = notes.find((n) => n.id === editingNoteId);
+      if (target && target.format !== 'text') return target.id;
+    }
+    if (activeView === 'watchlist' && watchListNotes.length > 0) {
+      const match = watchListNotes.find((n) => n.id === activeWatchListId) ?? watchListNotes[0];
+      if (match && match.format !== 'text') return match.id;
+    }
+    return null;
+  }, [editingNoteId, activeView, activeWatchListId, notes, watchListNotes]);
+
+  useEffect(() => {
+    if (!authReady || !uid || !focusedItemNoteId) {
+      setLoadingItemsFor(null);
+      return;
+    }
+    setLoadingItemsFor(focusedItemNoteId);
+    const unsubscribe = subscribeToNoteItems(
+      uid,
+      focusedItemNoteId,
+      (items) => {
+        setItemsByNoteId((prev) => ({ ...prev, [focusedItemNoteId]: items }));
+        setLoadedItemNoteIds((prev) => {
+          if (prev.has(focusedItemNoteId)) return prev;
+          const next = new Set(prev);
+          next.add(focusedItemNoteId);
+          return next;
+        });
+        setLoadingItemsFor((cur) => (cur === focusedItemNoteId ? null : cur));
+      },
+      (err) => {
+        setLoadingItemsFor((cur) => (cur === focusedItemNoteId ? null : cur));
+        reportError(err);
+      },
+    );
+    return unsubscribe;
+  }, [authReady, uid, focusedItemNoteId, reportError]);
+
+  const ensureFullItems = useCallback(
+    async (noteId: string): Promise<NoteListItem[]> => {
+      const target = notes.find((n) => n.id === noteId);
+      if (!target || target.format === 'text') return [];
+      if (loadedItemNoteIds.has(noteId)) {
+        return itemsByNoteId[noteId] ?? [];
+      }
+      if (!uid) return target.items;
+      const fetched = await fetchNoteItems(uid, noteId);
+      setItemsByNoteId((prev) => ({ ...prev, [noteId]: fetched }));
+      setLoadedItemNoteIds((prev) => new Set(prev).add(noteId));
+      return fetched;
+    },
+    [notes, loadedItemNoteIds, itemsByNoteId, uid],
+  );
+
+  // Preload full items when AI Assistant opens against a specific note
+  useEffect(() => {
+    if (!uid || !aiContext) return;
+    const idsToLoad = new Set<string>();
+    if (aiContext.noteId) idsToLoad.add(aiContext.noteId);
+    for (const id of aiContext.noteIds ?? []) idsToLoad.add(id);
+    for (const id of idsToLoad) {
+      const target = notes.find((n) => n.id === id);
+      if (target && target.format !== 'text' && !loadedItemNoteIds.has(id)) {
+        void ensureFullItems(id).catch(reportError);
+      }
+    }
+  }, [uid, aiContext, notes, loadedItemNoteIds, ensureFullItems, reportError]);
+
+  const handleSignIn = async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      console.error('Google sign-in failed:', err);
+      setAuthError('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOutUser();
+      setEditingNoteId(null);
+      setAiContext(null);
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  const handleUndo = useCallback(async () => {
+    const action = undoActionRef.current;
+    if (!action) return;
+    undoActionRef.current = null;
+    try {
+      await action.run();
+      showToast('Change undone.');
+    } catch (err) {
+      reportError(err);
+    }
+  }, [showToast, reportError]);
+
+  const handleMigrateLocalNotes = async () => {
+    if (!uid || pendingLocalNotes.length === 0) return;
+    setIsMigrating(true);
+    try {
+      const migrated = await migrateLocalNotesToCloud(uid, pendingLocalNotes);
+      saveNotes([]);
+      setPendingLocalNotes([]);
+      showToast(`Moved ${migrated} local ${migrated === 1 ? 'note' : 'notes'} to your cloud workspace.`);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setIsMigrating(false);
+    }
+  };
+
+  const customLabels = userProfile?.customLabels ?? [];
+  const layoutMode = userProfile?.layoutMode ?? 'grid';
+  const noticeDismissed = userProfile?.noticeDismissed ?? false;
 
   const allLabels = useMemo(() => {
     const set = new Set<string>(customLabels);
-    for (const note of notes) {
+    for (const note of hydratedNotes) {
       for (const l of note.labels) {
         if (l.trim()) set.add(l.trim());
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [notes, customLabels]);
-
-  const activeNotes = useMemo(() => notes.filter((n) => !n.archived), [notes]);
-  const watchListNotes = useMemo(() => activeNotes.filter(isWatchListNote), [activeNotes]);
+  }, [hydratedNotes, customLabels]);
 
   const counts = useMemo(
     () => ({
       notes: activeNotes.length,
-      watchListItems: watchListNotes.reduce((sum, n) => sum + n.items.length, 0),
+      watchListItems: watchListNotes.reduce((sum, n) => sum + (n.itemCount ?? n.items.length), 0),
       checklists: activeNotes.filter((n) => n.format !== 'text').length,
       summaries: activeNotes.filter((n) => Boolean(n.aiSummary || n.labels.includes('Summary'))).length,
-      archive: notes.filter((n) => n.archived).length,
+      archive: hydratedNotes.filter((n) => n.archived).length,
     }),
-    [activeNotes, watchListNotes, notes],
+    [activeNotes, watchListNotes, hydratedNotes],
   );
 
   const visibleNotes = useMemo(() => {
     let base: Note[];
     switch (activeView) {
       case 'archive':
-        base = notes.filter((n) => n.archived);
+        base = hydratedNotes.filter((n) => n.archived);
         break;
       case 'checklists':
         base = activeNotes.filter((n) => n.format !== 'text');
@@ -198,10 +439,8 @@ export default function App() {
       default:
         base = activeNotes;
     }
-
-    const searched = searchQuery.trim() ? base.filter((n) => noteHasSearchMatch(n, searchQuery)) : base;
-    return [...searched].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-  }, [activeView, activeLabel, notes, activeNotes, watchListNotes, searchQuery]);
+    return searchQuery.trim() ? base.filter((n) => noteHasSearchMatch(n, searchQuery)) : base;
+  }, [activeView, activeLabel, hydratedNotes, activeNotes, watchListNotes, searchQuery]);
 
   const pinnedNotes = useMemo(
     () => (activeView === 'archive' ? [] : visibleNotes.filter((n) => n.pinned)),
@@ -213,8 +452,8 @@ export default function App() {
   );
 
   const editingNote = useMemo(
-    () => (editingNoteId ? notes.find((n) => n.id === editingNoteId) ?? null : null),
-    [editingNoteId, notes],
+    () => (editingNoteId ? hydratedNotes.find((n) => n.id === editingNoteId) ?? null : null),
+    [editingNoteId, hydratedNotes],
   );
 
   const viewTitle = useMemo(() => {
@@ -234,95 +473,189 @@ export default function App() {
     }
   }, [activeView, activeLabel]);
 
+  // ── Cloud Mutations ─────────────────────────────────────────────────────────
   const handleCreateNote = (draft: Omit<Note, 'id' | 'createdAt' | 'updatedAt'>) => {
-    const now = new Date().toISOString();
-    const next: Note = {
-      ...draft,
-      id: createId('note'),
-      createdAt: now,
-      updatedAt: now,
-    };
-    setNotes((prev) => [next, ...prev]);
+    if (!uid) return;
+    void createCloudNote(uid, draft).catch(reportError);
   };
 
-  const handleUpdateNote = (updated: Note) => {
-    setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
+  const handleUpdateStatus = (noteId: string, status: { pinned?: boolean; archived?: boolean }) => {
+    if (!uid) return;
+    const prev = notes.find((n) => n.id === noteId);
+    void updateCloudNoteStatus(uid, noteId, status)
+      .then(() => {
+        if (status.archived !== undefined && prev) {
+          undoActionRef.current = {
+            run: () => updateCloudNoteStatus(uid, noteId, { archived: prev.archived, pinned: prev.pinned }),
+          };
+          showToast(status.archived ? 'Note archived.' : 'Note restored.', true);
+        }
+      })
+      .catch(reportError);
   };
 
-  const handleTogglePin = (noteId: string) => {
-    setNotes((prev) =>
-      prev.map((n) => (n.id === noteId ? { ...n, pinned: !n.pinned, updatedAt: new Date().toISOString() } : n)),
-    );
+  const handleUpdateMetadata = (
+    noteId: string,
+    meta: Partial<Pick<Note, 'title' | 'content' | 'format' | 'labels' | 'color' | 'isWatchList'>>,
+  ) => {
+    if (!uid) return;
+    void updateCloudNoteMetadata(uid, noteId, meta).catch(reportError);
   };
 
-  const handleToggleArchive = (noteId: string) => {
-    const target = notes.find((n) => n.id === noteId);
-    mutateWithUndo((prev) =>
-      prev.map((n) =>
-        n.id === noteId ? { ...n, archived: !n.archived, pinned: false, updatedAt: new Date().toISOString() } : n,
-      ),
-    );
-    showToast(target?.archived ? 'Note restored.' : 'Note archived.', true);
+  const handleDismissSummary = (noteId: string) => {
+    if (!uid) return;
+    void updateCloudNoteAiSummary(uid, noteId, null).catch(reportError);
+  };
+
+  const handleConvertFormat = (note: Note, target: NoteFormat) => {
+    if (!uid || note.format === target) return;
+    void (async () => {
+      try {
+        const currentItems = await ensureFullItems(note.id);
+        if (target === 'text') {
+          const fromItems = listItemsToText(currentItems, 'bullets');
+          const combined = [note.content.trim(), fromItems].filter(Boolean).join('\n\n');
+          await replaceCloudNoteFormatAndItems(uid, note.id, 'text', combined, []);
+          setItemsByNoteId((prev) => ({ ...prev, [note.id]: [] }));
+        } else if (note.format === 'text') {
+          const parsed = textToListItems(note.content);
+          await replaceCloudNoteFormatAndItems(uid, note.id, target, '', parsed);
+          setItemsByNoteId((prev) => ({ ...prev, [note.id]: parsed }));
+          setLoadedItemNoteIds((prev) => new Set(prev).add(note.id));
+        } else {
+          await updateCloudNoteMetadata(uid, note.id, { format: target });
+        }
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   };
 
   const handleRequestDelete = (note: Note) => {
+    if (!uid) return;
     setConfirmState({
       title: 'Delete note?',
-      description: `"${note.title.trim() || 'Untitled note'}" will be removed from this browser. You can immediately undo right after.`,
+      description: `"${note.title.trim() || 'Untitled note'}" will be permanently deleted from your cloud workspace.`,
       confirmLabel: 'Delete',
       tone: 'danger',
       onConfirm: () => {
-        mutateWithUndo((prev) => prev.filter((n) => n.id !== note.id));
-        if (editingNoteId === note.id) setEditingNoteId(null);
         setConfirmState(null);
-        showToast('Note deleted.', true);
+        void (async () => {
+          try {
+            const snapshotItems = note.format === 'text' ? [] : await ensureFullItems(note.id);
+            await deleteCloudNote(uid, note.id);
+            if (editingNoteId === note.id) setEditingNoteId(null);
+            undoActionRef.current = {
+              run: async () => {
+                await createCloudNote(uid, {
+                  id: note.id,
+                  title: note.title,
+                  content: note.content,
+                  format: note.format,
+                  items: snapshotItems,
+                  labels: note.labels,
+                  color: note.color,
+                  pinned: note.pinned,
+                  archived: note.archived,
+                  isWatchList: note.isWatchList,
+                  aiSummary: note.aiSummary,
+                  aiSummaryBullets: note.aiSummaryBullets,
+                  sources: note.sources,
+                });
+              },
+            };
+            showToast('Note deleted.', true);
+          } catch (err) {
+            reportError(err);
+          }
+        })();
       },
     });
   };
 
   const handleToggleItem = (noteId: string, itemId: string) => {
-    setNotes((prev) =>
-      prev.map((n) => {
-        if (n.id !== noteId) return n;
-        return {
-          ...n,
-          items: n.items.map((item) => (item.id === itemId ? { ...item, checked: !item.checked } : item)),
-          updatedAt: new Date().toISOString(),
-        };
-      }),
-    );
+    if (!uid) return;
+    void (async () => {
+      try {
+        const allItems = await ensureFullItems(noteId);
+        const target = allItems.find((i) => i.id === itemId);
+        if (!target) return;
+        const nextAll = allItems.map((i) => (i.id === itemId ? { ...i, checked: !i.checked } : i));
+        setItemsByNoteId((prev) => ({ ...prev, [noteId]: nextAll }));
+        await toggleCloudNoteItem(uid, noteId, itemId, !target.checked, nextAll);
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   };
 
-  const handleRemoveItem = (noteId: string, itemId: string) => {
-    setNotes((prev) =>
-      prev.map((n) => {
-        if (n.id !== noteId) return n;
-        return {
-          ...n,
-          items: n.items.filter((item) => item.id !== itemId),
-          updatedAt: new Date().toISOString(),
-        };
-      }),
-    );
+  const handleAddItem = (noteId: string, item: NoteListItem) => {
+    if (!uid) return;
+    void (async () => {
+      try {
+        const allItems = await ensureFullItems(noteId);
+        const nextAll = [...allItems, item];
+        setItemsByNoteId((prev) => ({ ...prev, [noteId]: nextAll }));
+        await addCloudNoteItems(uid, noteId, [item], nextAll);
+      } catch (err) {
+        reportError(err);
+      }
+    })();
+  };
+
+  const handleUpdateItem = (noteId: string, updatedItem: NoteListItem) => {
+    if (!uid) return;
+    void (async () => {
+      try {
+        const allItems = await ensureFullItems(noteId);
+        const nextAll = allItems.map((i) => (i.id === updatedItem.id ? updatedItem : i));
+        setItemsByNoteId((prev) => ({ ...prev, [noteId]: nextAll }));
+        await updateCloudNoteItem(uid, noteId, updatedItem, nextAll);
+      } catch (err) {
+        reportError(err);
+      }
+    })();
+  };
+
+  const handleDeleteItem = (noteId: string, itemId: string) => {
+    if (!uid) return;
+    void (async () => {
+      try {
+        const allItems = await ensureFullItems(noteId);
+        const nextAll = allItems.filter((i) => i.id !== itemId);
+        setItemsByNoteId((prev) => ({ ...prev, [noteId]: nextAll }));
+        await deleteCloudNoteItems(uid, noteId, [itemId], nextAll);
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   };
 
   const handleCopyForKeep = async (note: Note, style: 'bullets' | 'keep-checklist' = 'bullets') => {
-    const text = formatNoteForKeep(note, style);
-    const ok = await copyTextToClipboard(text);
-    showToast(ok ? 'Copied bullet list—ready to paste into Google Keep.' : 'Could not access clipboard.');
+    try {
+      const fullItems = note.format === 'text' ? [] : await ensureFullItems(note.id);
+      const text = formatNoteForKeep({ ...note, items: fullItems }, style);
+      const ok = await copyTextToClipboard(text);
+      showToast(ok ? 'Copied bullet list—ready to paste into Google Keep.' : 'Could not access clipboard.');
+    } catch (err) {
+      reportError(err);
+    }
   };
 
   const handleCopyWatchList = async (note: Note, onlyUnwatched: boolean) => {
-    const subset = onlyUnwatched
-      ? { ...note, items: note.items.filter((i) => !i.checked) }
-      : note;
-    const text = formatNoteForKeep(subset, 'bullets');
-    const ok = await copyTextToClipboard(text);
-    showToast(
-      ok
-        ? `Copied ${subset.items.length} ${onlyUnwatched ? 'unwatched ' : ''}items for Google Keep.`
-        : 'Could not access clipboard.',
-    );
+    try {
+      const fullItems = await ensureFullItems(note.id);
+      const subsetItems = onlyUnwatched ? fullItems.filter((i) => !i.checked) : fullItems;
+      const text = formatNoteForKeep({ ...note, items: subsetItems }, 'bullets');
+      const ok = await copyTextToClipboard(text);
+      showToast(
+        ok
+          ? `Copied ${subsetItems.length} ${onlyUnwatched ? 'unwatched ' : ''}items for Google Keep.`
+          : 'Could not access clipboard.',
+      );
+    } catch (err) {
+      reportError(err);
+    }
   };
 
   const handleAppendItemsToNamedList = (params: {
@@ -344,36 +677,51 @@ export default function App() {
         (n.title.trim().toLowerCase() === cleanName.toLowerCase() || (isWL && isWatchListNote(n))),
     );
 
-    const now = new Date().toISOString();
-
-    if (existing) {
-      const existingItems = existing.format === 'text' ? [] : existing.items;
-      const { merged, addedCount, skippedCount } = mergeUniqueListItems(existingItems, params.items);
-      mutateWithUndo((prev) =>
-        prev.map((n) => {
-          if (n.id !== existing.id) return n;
-          const labels = isWL && !n.labels.includes('Watch List') ? [...n.labels, 'Watch List'] : n.labels;
-          return {
-            ...n,
-            format: n.format === 'text' ? params.format : n.format,
-            items: merged,
-            labels,
-            isWatchList: n.isWatchList || isWL,
-            sources: params.sources && params.sources.length > 0 ? params.sources : n.sources,
-            updatedAt: now,
-          };
-        }),
-      );
-      showToast(
-        `Added ${addedCount} ${addedCount === 1 ? 'item' : 'items'} to ${existing.title || cleanName}.`,
-        true,
-      );
-      return { noteTitle: existing.title || cleanName, addedCount, skippedCount, canUndo: true };
+    if (!uid) {
+      return { noteTitle: cleanName, addedCount: 0, skippedCount: 0, canUndo: false };
     }
 
+    if (existing) {
+      void (async () => {
+        try {
+          const existingItems = existing.format === 'text' ? [] : await ensureFullItems(existing.id);
+          const { merged, addedCount } = mergeUniqueListItems(existingItems, params.items);
+          const addedOnly = merged.slice(existingItems.length);
+          const labels = isWL && !existing.labels.includes('Watch List') ? [...existing.labels, 'Watch List'] : existing.labels;
+          await addCloudNoteItems(uid, existing.id, addedOnly, merged, {
+            format: existing.format === 'text' ? params.format : existing.format,
+            labels,
+            isWatchList: existing.isWatchList || isWL,
+            sources: params.sources,
+          });
+          setItemsByNoteId((prev) => ({ ...prev, [existing.id]: merged }));
+          setLoadedItemNoteIds((prev) => new Set(prev).add(existing.id));
+          undoActionRef.current = {
+            run: async () => {
+              await deleteCloudNoteItems(
+                uid,
+                existing.id,
+                addedOnly.map((i) => i.id),
+                existingItems,
+              );
+              setItemsByNoteId((prev) => ({ ...prev, [existing.id]: existingItems }));
+            },
+          };
+          showToast(
+            `Saved ${addedCount} ${addedCount === 1 ? 'item' : 'items'} to ${existing.title || cleanName}.`,
+            true,
+          );
+        } catch (err) {
+          reportError(err);
+        }
+      })();
+      return { noteTitle: existing.title || cleanName, addedCount: params.items.length, skippedCount: 0, canUndo: true };
+    }
+
+    const newNoteId = createId('note');
     const newItems = toListItems(params.items);
-    const created: Note = {
-      id: createId('note'),
+    void createCloudNote(uid, {
+      id: newNoteId,
       title: cleanName,
       content: '',
       format: params.format === 'text' ? 'checklist' : params.format,
@@ -384,11 +732,15 @@ export default function App() {
       archived: false,
       isWatchList: isWL,
       sources: params.sources,
-      createdAt: now,
-      updatedAt: now,
-    };
-    mutateWithUndo((prev) => [created, ...prev]);
-    showToast(`Created "${cleanName}" with ${newItems.length} items.`, true);
+    })
+      .then(() => {
+        undoActionRef.current = {
+          run: () => deleteCloudNote(uid, newNoteId),
+        };
+        showToast(`Created "${cleanName}" with ${newItems.length} items.`, true);
+      })
+      .catch(reportError);
+
     return { noteTitle: cleanName, addedCount: newItems.length, skippedCount: 0, canUndo: true };
   };
 
@@ -403,10 +755,9 @@ export default function App() {
     label?: string;
     isWatchList?: boolean;
   }) => {
-    const now = new Date().toISOString();
+    if (!uid) return;
     const listItems = params.format === 'text' ? [] : toListItems(params.items);
-    const note: Note = {
-      id: createId('note'),
+    void createCloudNote(uid, {
       title: params.title.trim() || 'Untitled',
       content: params.format === 'text' ? params.content : '',
       format: params.format,
@@ -419,10 +770,7 @@ export default function App() {
       aiSummaryBullets: params.bullets,
       sources: params.sources,
       isWatchList: params.isWatchList,
-      createdAt: now,
-      updatedAt: now,
-    };
-    mutateWithUndo((prev) => [note, ...prev]);
+    }).catch(reportError);
   };
 
   const handleAttachSummaryToNote = (
@@ -431,19 +779,8 @@ export default function App() {
     bullets: string[],
     sources: AiAssistResponse['sources'],
   ) => {
-    mutateWithUndo((prev) =>
-      prev.map((n) =>
-        n.id === noteId
-          ? {
-              ...n,
-              aiSummary: summary,
-              aiSummaryBullets: bullets,
-              sources: sources.length > 0 ? sources : n.sources,
-              updatedAt: new Date().toISOString(),
-            }
-          : n,
-      ),
-    );
+    if (!uid) return;
+    void updateCloudNoteAiSummary(uid, noteId, summary, bullets, sources).catch(reportError);
   };
 
   const handleRequestReplaceNote = (
@@ -452,6 +789,7 @@ export default function App() {
     format: NoteFormat,
     items: AiGeneratedItem[],
   ) => {
+    if (!uid) return;
     const target = notes.find((n) => n.id === noteId);
     if (!target) return;
     setConfirmState({
@@ -460,44 +798,46 @@ export default function App() {
       confirmLabel: 'Replace content',
       tone: 'default',
       onConfirm: () => {
-        mutateWithUndo((prev) =>
-          prev.map((n) =>
-            n.id === noteId
-              ? {
-                  ...n,
-                  format,
-                  content: '',
-                  items: toListItems(items),
-                  aiSummary: result.summary || n.aiSummary,
-                  sources: result.sources.length > 0 ? result.sources : n.sources,
-                  updatedAt: new Date().toISOString(),
-                }
-              : n,
-          ),
-        );
         setConfirmState(null);
         setAiContext(null);
-        showToast('Note updated.', true);
+        const nextItems = toListItems(items);
+        void replaceCloudNoteFormatAndItems(uid, noteId, format, '', nextItems, {
+          aiSummary: result.summary || target.aiSummary,
+          sources: result.sources,
+        })
+          .then(() => {
+            setItemsByNoteId((prev) => ({ ...prev, [noteId]: nextItems }));
+            setLoadedItemNoteIds((prev) => new Set(prev).add(noteId));
+            showToast('Note updated.');
+          })
+          .catch(reportError);
       },
     });
   };
 
   const handleSendNoteToWatchList = (note: Note) => {
-    const incoming: AiGeneratedItem[] = note.items.map((i, idx) => ({
-      text: i.text,
-      rating: i.rating,
-      meta: i.meta,
-      rank: idx + 1,
-    }));
-    handleAppendItemsToNamedList({
-      targetName: 'Watch List',
-      items: incoming,
-      format: 'checklist',
-      isWatchList: true,
-    });
+    void (async () => {
+      try {
+        const fullItems = await ensureFullItems(note.id);
+        handleAppendItemsToNamedList({
+          targetName: 'Watch List',
+          items: fullItems.map((i, idx) => ({
+            text: i.text,
+            rating: i.rating,
+            meta: i.meta,
+            rank: idx + 1,
+          })),
+          format: 'checklist',
+          isWatchList: true,
+        });
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   };
 
   const handleAddManualWatchItem = (noteId: string | null, text: string, rating?: string) => {
+    if (!uid) return;
     if (!noteId) {
       handleAppendItemsToNamedList({
         targetName: 'Watch List',
@@ -507,50 +847,78 @@ export default function App() {
       });
       return;
     }
-    setNotes((prev) =>
-      prev.map((n) => {
-        if (n.id !== noteId) return n;
-        return {
-          ...n,
-          items: [
-            { id: createId('item'), text, checked: false, ...(rating ? { rating } : {}), rank: 1 },
-            ...n.items.map((item, idx) => ({ ...item, rank: idx + 2 })),
-          ],
-          updatedAt: new Date().toISOString(),
+    void (async () => {
+      try {
+        const allItems = await ensureFullItems(noteId);
+        const newItem: NoteListItem = {
+          id: createId('item'),
+          text,
+          checked: false,
+          ...(rating ? { rating } : {}),
+          rank: allItems.length + 1,
         };
-      }),
-    );
+        const nextAll = [...allItems, newItem];
+        setItemsByNoteId((prev) => ({ ...prev, [noteId]: nextAll }));
+        await addCloudNoteItems(uid, noteId, [newItem], nextAll);
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   };
 
   const handleRequestClearWatched = (note: Note) => {
-    const watchedCount = note.items.filter((i) => i.checked).length;
+    if (!uid) return;
+    const watchedCount = note.itemsLoaded
+      ? note.items.filter((i) => i.checked).length
+      : (note.checkedCount ?? 0);
     setConfirmState({
       title: `Remove ${watchedCount} watched ${watchedCount === 1 ? 'item' : 'items'}?`,
       description: `This clears all checked titles from "${note.title || 'Watch List'}".`,
       confirmLabel: 'Remove watched',
       tone: 'danger',
       onConfirm: () => {
-        mutateWithUndo((prev) =>
-          prev.map((n) =>
-            n.id === note.id
-              ? {
-                  ...n,
-                  items: n.items.filter((i) => !i.checked).map((item, idx) => ({ ...item, rank: idx + 1 })),
-                  updatedAt: new Date().toISOString(),
-                }
-              : n,
-          ),
-        );
         setConfirmState(null);
-        showToast(`Removed ${watchedCount} watched items.`, true);
+        void (async () => {
+          try {
+            const allItems = await ensureFullItems(note.id);
+            const removedIds = allItems.filter((i) => i.checked).map((i) => i.id);
+            const remaining = allItems.filter((i) => !i.checked);
+            await deleteCloudNoteItems(uid, note.id, removedIds, remaining);
+            setItemsByNoteId((prev) => ({ ...prev, [note.id]: remaining }));
+            showToast(`Removed ${removedIds.length} watched items.`);
+          } catch (err) {
+            reportError(err);
+          }
+        })();
       },
     });
   };
 
   const handleImportNotes = (imported: Note[]) => {
-    mutateWithUndo((prev) => [...imported, ...prev]);
-    setActiveView('notes');
-    showToast(`Imported ${imported.length} ${imported.length === 1 ? 'note' : 'notes'}.`, true);
+    if (!uid) return;
+    void migrateLocalNotesToCloud(uid, imported)
+      .then((count) => {
+        setActiveView('notes');
+        showToast(`Imported ${count} ${count === 1 ? 'note' : 'notes'} to cloud.`);
+      })
+      .catch(reportError);
+  };
+
+  const handleExportNotes = () => {
+    if (!uid) return;
+    void (async () => {
+      try {
+        const full: Note[] = [];
+        for (const note of notes) {
+          const items = note.format === 'text' ? [] : await ensureFullItems(note.id);
+          full.push({ ...note, items });
+        }
+        exportNotesAsJson(full);
+        showToast('Exported notes backup as JSON.');
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   };
 
   const handleToggleSelectNote = (noteId: string) => {
@@ -561,6 +929,29 @@ export default function App() {
       return next;
     });
   };
+
+  const handleUpdatePrefs = (prefs: Partial<Pick<UserProfile, 'customLabels' | 'layoutMode' | 'noticeDismissed'>>) => {
+    if (!uid || !userProfile) return;
+    setUserProfile((prev) => (prev ? { ...prev, ...prefs } : prev));
+    void updateUserPreferences(uid, prefs).catch(reportError);
+  };
+
+  // Auth loading gate
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-stone-50">
+        <div className="flex items-center gap-2.5 text-sm text-stone-500">
+          <Loader2 className="h-4 w-4 animate-spin text-amber-600" />
+          <span>Connecting to Pinmark...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Signed-out gate
+  if (!user || !userProfile) {
+    return <AuthGate onSignIn={() => void handleSignIn()} isSigningIn={isSigningIn} error={authError ?? cloudError} />;
+  }
 
   const renderGrid = (list: Note[]) => (
     <div
@@ -578,8 +969,8 @@ export default function App() {
           selected={selectedNoteIds.has(note.id)}
           onToggleSelect={handleToggleSelectNote}
           onOpen={(n) => setEditingNoteId(n.id)}
-          onTogglePin={handleTogglePin}
-          onToggleArchive={handleToggleArchive}
+          onTogglePin={(id) => handleUpdateStatus(id, { pinned: !note.pinned })}
+          onToggleArchive={(id) => handleUpdateStatus(id, { archived: !note.archived, pinned: false })}
           onRequestDelete={handleRequestDelete}
           onToggleItem={handleToggleItem}
           onCopyForKeep={(n) => void handleCopyForKeep(n)}
@@ -607,17 +998,16 @@ export default function App() {
         }}
         onAddLabel={(label) => {
           if (!allLabels.includes(label)) {
-            setCustomLabels((prev) => [...prev, label]);
+            handleUpdatePrefs({ customLabels: [...customLabels, label] });
           }
           setActiveView('label');
           setActiveLabel(label);
         }}
         onOpenImport={() => setImportOpen(true)}
-        onExportNotes={() => {
-          exportNotesAsJson(notes);
-          showToast('Exported notes backup as JSON.');
-        }}
-        hasNotes={notes.length > 0}
+        onExportNotes={handleExportNotes}
+        hasNotes={hydratedNotes.length > 0}
+        userProfile={userProfile}
+        onSignOut={() => void handleSignOut()}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -634,29 +1024,79 @@ export default function App() {
           }
         />
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-7 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6 max-w-[1600px] w-full mx-auto">
+          {!isOnline && (
+            <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+              <WifiOff className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+              <span>Offline — showing cached data. Cloud writes will resume when connected.</span>
+            </div>
+          )}
+
+          {cloudError && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
+              <span>{cloudError}</span>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="font-semibold underline underline-offset-2 whitespace-nowrap"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {pendingLocalNotes.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50/75 px-4 py-2.5 text-xs text-amber-950">
+              <div className="flex items-center gap-2">
+                <Cloud className="h-4 w-4 text-amber-700 shrink-0" />
+                <span>
+                  Found <strong className="tabular-nums">{pendingLocalNotes.length}</strong>{' '}
+                  {pendingLocalNotes.length === 1 ? 'note' : 'notes'} saved locally in this browser.
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isMigrating}
+                  onClick={() => void handleMigrateLocalNotes()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isMigrating && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>Move to cloud</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveNotes([]);
+                    setPendingLocalNotes([]);
+                  }}
+                  className="text-stone-500 hover:text-stone-900 whitespace-nowrap"
+                >
+                  Skip
+                </button>
+              </div>
+            </div>
+          )}
+
           {!noticeDismissed && (
             <div className="flex items-start sm:items-center justify-between gap-3 rounded-lg border border-stone-200 bg-white px-4 py-2.5 text-xs text-stone-600">
               <div className="flex items-start sm:items-center gap-2.5 min-w-0">
                 <Info className="h-4 w-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
                 <p className="leading-relaxed">
-                  Notes are saved locally in this browser. Direct Google Keep sync requires a Google Workspace enterprise account—use{' '}
+                  All notes and lists sync automatically to your private Firebase cloud. To bring in notes from Google Keep, use{' '}
                   <button
                     type="button"
                     onClick={() => setImportOpen(true)}
                     className="font-medium text-stone-900 underline underline-offset-2 hover:text-amber-700"
                   >
                     Import from Keep
-                  </button>{' '}
-                  or Copy for Keep anytime.
+                  </button>
+                  .
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setNoticeDismissed(true);
-                  saveNoticeDismissed(true);
-                }}
+                onClick={() => handleUpdatePrefs({ noticeDismissed: true })}
                 aria-label="Dismiss notice"
                 className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-stone-400 hover:bg-stone-100 hover:text-stone-700"
               >
@@ -665,14 +1105,33 @@ export default function App() {
             </div>
           )}
 
-          {activeView === 'watchlist' ? (
+          {loadingNotes ? (
+            <div className="space-y-6">
+              <div className="mx-auto max-w-2xl h-14 rounded-xl border border-stone-200 bg-white animate-pulse" />
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-36 rounded-xl border border-stone-200 bg-white p-4 space-y-3 animate-pulse"
+                  >
+                    <div className="h-4 w-1/2 rounded bg-stone-200/80" />
+                    <div className="h-3 w-full rounded bg-stone-100" />
+                    <div className="h-3 w-4/5 rounded bg-stone-100" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : activeView === 'watchlist' ? (
             <WatchListView
               watchListNotes={watchListNotes}
+              itemsLoading={Boolean(loadingItemsFor && focusedItemNoteId === loadingItemsFor)}
+              onSelectWatchListNote={(id) => setActiveWatchListId(id)}
               onToggleItem={handleToggleItem}
-              onRemoveItem={handleRemoveItem}
+              onRemoveItem={handleDeleteItem}
               onAddManualItem={handleAddManualWatchItem}
               onChangeFormat={(noteId, format) => {
-                setNotes((prev) => prev.map((n) => (n.id === noteId ? convertNoteFormat(n, format) : n)));
+                const target = hydratedNotes.find((n) => n.id === noteId);
+                if (target) handleConvertFormat(target, format);
               }}
               onCopyForKeep={(note, onlyUnwatched) => void handleCopyWatchList(note, onlyUnwatched)}
               onRequestClearWatched={handleRequestClearWatched}
@@ -775,10 +1234,7 @@ export default function App() {
                     <div className="inline-flex items-center rounded-lg bg-stone-200/70 p-0.5">
                       <button
                         type="button"
-                        onClick={() => {
-                          setLayoutMode('grid');
-                          saveLayoutMode('grid');
-                        }}
+                        onClick={() => handleUpdatePrefs({ layoutMode: 'grid' })}
                         aria-label="Grid layout"
                         title="Grid layout"
                         className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
@@ -791,10 +1247,7 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setLayoutMode('list');
-                          saveLayoutMode('list');
-                        }}
+                        onClick={() => handleUpdatePrefs({ layoutMode: 'list' })}
                         aria-label="List layout"
                         title="List layout"
                         className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
@@ -902,9 +1355,17 @@ export default function App() {
 
       <NoteEditorModal
         note={editingNote}
+        itemsLoading={Boolean(editingNote && loadingItemsFor === editingNote.id)}
         allLabels={allLabels}
         onClose={() => setEditingNoteId(null)}
-        onUpdate={handleUpdateNote}
+        onUpdateStatus={handleUpdateStatus}
+        onUpdateMetadata={handleUpdateMetadata}
+        onDismissSummary={handleDismissSummary}
+        onConvertFormat={handleConvertFormat}
+        onToggleItem={handleToggleItem}
+        onAddItem={handleAddItem}
+        onUpdateItem={handleUpdateItem}
+        onDeleteItem={handleDeleteItem}
         onRequestDelete={handleRequestDelete}
         onCopyForKeep={(n, style) => void handleCopyForKeep(n, style)}
         onRunAi={(n, mode) => setAiContext({ mode, noteId: n.id })}
@@ -913,13 +1374,13 @@ export default function App() {
 
       <AiAssistantDrawer
         context={aiContext}
-        notes={notes}
+        notes={hydratedNotes}
         onClose={() => setAiContext(null)}
         onSaveAsNewNote={handleSaveAiAsNewNote}
         onAttachSummaryToNote={handleAttachSummaryToNote}
         onAppendItemsToNamedList={handleAppendItemsToNamedList}
         onRequestReplaceNote={handleRequestReplaceNote}
-        onUndoLastMutation={handleUndo}
+        onUndoLastMutation={() => void handleUndo()}
         onOpenWatchList={() => setActiveView('watchlist')}
         onNotify={(msg) => showToast(msg)}
       />
@@ -950,7 +1411,7 @@ export default function App() {
           {toast.canUndo && (
             <button
               type="button"
-              onClick={handleUndo}
+              onClick={() => void handleUndo()}
               className="inline-flex items-center gap-1 font-semibold text-amber-300 hover:text-amber-200 whitespace-nowrap shrink-0"
             >
               <RotateCcw className="h-3 w-3" />

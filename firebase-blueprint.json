@@ -1,0 +1,228 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private workspace profile and preferences for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document path ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google sign-in.",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified email address (PII, owner-only access).",
+          "maxLength": 200
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional avatar URL from Google sign-in.",
+          "maxLength": 500
+        },
+        "customLabels": {
+          "type": "array",
+          "description": "User-defined label names for organizing notes (max 50)."
+        },
+        "layoutMode": {
+          "type": "string",
+          "description": "Preferred note grid layout.",
+          "enum": ["grid", "list"]
+        },
+        "noticeDismissed": {
+          "type": "boolean",
+          "description": "Whether the Keep Takeout info banner was dismissed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set once on profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every preference change."
+        }
+      },
+      "required": ["uid", "displayName", "email", "customLabels", "layoutMode", "noticeDismissed", "createdAt", "updatedAt"]
+    },
+    "Note": {
+      "title": "Note",
+      "description": "A user-owned text note, bullet list, checklist, or watch list header document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent userId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Note title.",
+          "maxLength": 200
+        },
+        "content": {
+          "type": "string",
+          "description": "Body prose for text notes.",
+          "maxLength": 30000
+        },
+        "format": {
+          "type": "string",
+          "description": "Presentation mode for the note body.",
+          "enum": ["text", "checklist", "bullets"]
+        },
+        "labels": {
+          "type": "array",
+          "description": "Assigned label strings (max 20)."
+        },
+        "color": {
+          "type": "string",
+          "description": "Card tint palette key.",
+          "enum": ["default", "butter", "sage", "mist", "blush", "stone"]
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the note is pinned at the top."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Whether the note is archived."
+        },
+        "isWatchList": {
+          "type": "boolean",
+          "description": "Whether this note is surfaced in the Watch List view."
+        },
+        "aiSummary": {
+          "type": "string",
+          "description": "Optional AI-generated summary paragraph.",
+          "maxLength": 5000
+        },
+        "aiSummaryBullets": {
+          "type": "array",
+          "description": "Optional AI summary key takeaway bullets (max 20)."
+        },
+        "sources": {
+          "type": "array",
+          "description": "Optional grounded source citations (max 12)."
+        },
+        "previewItems": {
+          "type": "array",
+          "description": "Compact preview of the first 8 subcollection list items for grid rendering."
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Total number of items stored in the items subcollection (0 to 2000)."
+        },
+        "checkedCount": {
+          "type": "integer",
+          "description": "Number of completed items stored in the items subcollection (0 to 2000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was last modified."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "content",
+        "format",
+        "labels",
+        "color",
+        "pinned",
+        "archived",
+        "isWatchList",
+        "previewItems",
+        "itemCount",
+        "checkedCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NoteItem": {
+      "title": "Note List Item",
+      "description": "An individual checklist item, bullet point, or watch list entry inside a note's items subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent userId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noteId": {
+          "type": "string",
+          "description": "Parent note document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "text": {
+          "type": "string",
+          "description": "Primary item text or title.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "checked": {
+          "type": "boolean",
+          "description": "Completion or watched status."
+        },
+        "rating": {
+          "type": "string",
+          "description": "Optional rating string (e.g., '8.4 IMDb').",
+          "maxLength": 60
+        },
+        "meta": {
+          "type": "string",
+          "description": "Optional short metadata context (e.g., 'Sci-Fi · 2026').",
+          "maxLength": 180
+        },
+        "rank": {
+          "type": "integer",
+          "description": "Sort order index (0 to 10000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when item was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when item was last modified."
+        }
+      },
+      "required": ["ownerId", "noteId", "text", "checked", "rank", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and workspace settings (owner-only read/write, PII isolated)."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/Note" },
+      "description": "Notes, task lists, bullet lists, and watch list metadata belonging to the user."
+    },
+    "/users/{userId}/notes/{noteId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/NoteItem" },
+      "description": "Individual checklist, bullet, or watch list items belonging to a parent note."
+    }
+  }
+}

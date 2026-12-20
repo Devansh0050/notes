@@ -5,6 +5,7 @@ import {
   Copy,
   Film,
   List,
+  Loader2,
   Plus,
   Search,
   Trash2,
@@ -16,6 +17,8 @@ import { parseNumericRating } from '../utils/noteHelpers';
 
 interface WatchListViewProps {
   watchListNotes: Note[];
+  itemsLoading: boolean;
+  onSelectWatchListNote?: (noteId: string) => void;
   onToggleItem: (noteId: string, itemId: string) => void;
   onRemoveItem: (noteId: string, itemId: string) => void;
   onAddManualItem: (noteId: string | null, text: string, rating?: string) => void;
@@ -30,6 +33,8 @@ type SortBy = 'order' | 'rating' | 'title';
 
 export function WatchListView({
   watchListNotes,
+  itemsLoading,
+  onSelectWatchListNote,
   onToggleItem,
   onRemoveItem,
   onAddManualItem,
@@ -52,8 +57,10 @@ export function WatchListView({
 
   const stats = useMemo(() => {
     if (!activeNote) return { total: 0, watched: 0, pct: 0 };
-    const total = activeNote.items.length;
-    const watched = activeNote.items.filter((i) => i.checked).length;
+    const total = activeNote.itemsLoaded ? activeNote.items.length : (activeNote.itemCount ?? activeNote.items.length);
+    const watched = activeNote.itemsLoaded
+      ? activeNote.items.filter((i) => i.checked).length
+      : (activeNote.checkedCount ?? activeNote.items.filter((i) => i.checked).length);
     return { total, watched, pct: total > 0 ? Math.round((watched / total) * 100) : 0 };
   }, [activeNote]);
 
@@ -158,7 +165,10 @@ export function WatchListView({
                 <button
                   key={n.id}
                   type="button"
-                  onClick={() => setSelectedNoteId(n.id)}
+                  onClick={() => {
+                    setSelectedNoteId(n.id);
+                    onSelectWatchListNote?.(n.id);
+                  }}
                   className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors whitespace-nowrap ${
                     n.id === activeNote.id
                       ? 'bg-stone-900 text-white'
@@ -344,7 +354,12 @@ export function WatchListView({
 
       {/* Table/List surface */}
       <div className="rounded-xl border border-stone-200 bg-white overflow-hidden">
-        {visibleItems.length === 0 ? (
+        {itemsLoading && !activeNote.itemsLoaded ? (
+          <div className="py-12 flex items-center justify-center gap-2 text-sm text-stone-500">
+            <Loader2 className="h-4 w-4 animate-spin text-amber-600" />
+            <span>Loading watch list items...</span>
+          </div>
+        ) : visibleItems.length === 0 ? (
           <div className="py-12 text-center text-sm text-stone-500">
             No items match your current filter.
           </div>

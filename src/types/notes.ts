@@ -22,6 +22,10 @@ export interface Note {
   content: string;
   format: NoteFormat;
   items: NoteListItem[];
+  previewItems?: NoteListItem[];
+  itemCount?: number;
+  checkedCount?: number;
+  itemsLoaded?: boolean;
   labels: string[];
   color: NoteColor;
   pinned: boolean;
@@ -32,6 +36,16 @@ export interface Note {
   isWatchList?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  email: string;
+  photoURL?: string;
+  customLabels: string[];
+  layoutMode: 'grid' | 'list';
+  noticeDismissed: boolean;
 }
 
 export type WorkspaceView = 'notes' | 'watchlist' | 'checklists' | 'summaries' | 'archive' | 'label';

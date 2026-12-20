@@ -5,13 +5,15 @@ import {
   Download,
   FileText,
   Film,
+  LogOut,
   Plus,
   StickyNote,
   Tag,
   Upload,
   X,
 } from 'lucide-react';
-import type { WorkspaceView } from '../types/notes';
+import type { UserProfile, WorkspaceView } from '../types/notes';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
   activeView: WorkspaceView;
@@ -31,6 +33,8 @@ interface SidebarProps {
   onOpenImport: () => void;
   onExportNotes: () => void;
   hasNotes: boolean;
+  userProfile: UserProfile;
+  onSignOut: () => void;
 }
 
 export function Sidebar({
@@ -45,6 +49,8 @@ export function Sidebar({
   onOpenImport,
   onExportNotes,
   hasNotes,
+  userProfile,
+  onSignOut,
 }: SidebarProps) {
   const [addingLabel, setAddingLabel] = useState(false);
   const [draftLabel, setDraftLabel] = useState('');
@@ -214,6 +220,7 @@ export function Sidebar({
       </nav>
 
       <div className="p-3 border-t border-stone-100 space-y-1 shrink-0">
+        <PWAInstallButton variant="sidebar" />
         <button
           type="button"
           onClick={() => {
@@ -234,6 +241,36 @@ export function Sidebar({
           <Download className="h-4 w-4 text-stone-400 shrink-0" />
           <span>Export backup</span>
         </button>
+
+        <div className="mt-2 pt-2.5 border-t border-stone-100 flex items-center justify-between gap-2 px-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {userProfile.photoURL ? (
+              <img
+                src={userProfile.photoURL}
+                alt={userProfile.displayName}
+                referrerPolicy="no-referrer"
+                className="h-7 w-7 rounded-full object-cover border border-stone-200 shrink-0"
+              />
+            ) : (
+              <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-100 text-xs font-semibold text-amber-900 shrink-0">
+                {(userProfile.displayName || 'U').slice(0, 1).toUpperCase()}
+              </span>
+            )}
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-stone-900">{userProfile.displayName}</div>
+              <div className="truncate text-[11px] text-stone-400">{userProfile.email}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onSignOut}
+            title="Sign out"
+            aria-label="Sign out"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-400 hover:bg-stone-100 hover:text-stone-900 transition-colors"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </div>
       </div>
     </div>
   );

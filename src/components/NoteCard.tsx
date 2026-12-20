@@ -53,7 +53,8 @@ export function NoteCard({
   const uncheckedItems = note.format === 'checklist' ? note.items.filter((i) => !i.checked) : note.items;
   const checkedCount = note.format === 'checklist' ? counts.checked : 0;
   const visibleItems = uncheckedItems.slice(0, MAX_PREVIEW_ITEMS);
-  const hiddenCount = Math.max(0, uncheckedItems.length - visibleItems.length);
+  const totalUnchecked = note.format === 'checklist' ? Math.max(0, counts.total - counts.checked) : counts.total;
+  const hiddenCount = Math.max(0, totalUnchecked - visibleItems.length);
 
   const metaParts: string[] = [];
   if (watchList && !note.labels.some((l) => l.toLowerCase() === 'watch list')) {

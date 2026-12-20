@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all access unless explicitly permitted below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Shared Primitives ─────────────────────────────────────────────────────
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isBoundedStringList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string);
+    }
+
+    function isBoundedMapList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is map);
+    }
+
+    // ── Validation Blueprints (called on both create and update) ──────────────
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'customLabels',
+          'layoutMode', 'noticeDismissed', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoURL', 'customLabels',
+          'layoutMode', 'noticeDismissed', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 200
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && isBoundedStringList(data.customLabels, 50)
+        && data.layoutMode in ['grid', 'list']
+        && data.noticeDismissed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNote(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'content', 'format', 'labels', 'color',
+          'pinned', 'archived', 'isWatchList', 'previewItems',
+          'itemCount', 'checkedCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'content', 'format', 'labels', 'color',
+          'pinned', 'archived', 'isWatchList', 'previewItems',
+          'itemCount', 'checkedCount', 'aiSummary', 'aiSummaryBullets',
+          'sources', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() <= 200
+        && data.content is string && data.content.size() <= 30000
+        && data.format in ['text', 'checklist', 'bullets']
+        && isBoundedStringList(data.labels, 20)
+        && data.color in ['default', 'butter', 'sage', 'mist', 'blush', 'stone']
+        && data.pinned is bool
+        && data.archived is bool
+        && data.isWatchList is bool
+        && (!('aiSummary' in data) || (data.aiSummary is string && data.aiSummary.size() <= 5000))
+        && (!('aiSummaryBullets' in data) || isBoundedStringList(data.aiSummaryBullets, 20))
+        && (!('sources' in data) || isBoundedMapList(data.sources, 12))
+        && isBoundedMapList(data.previewItems, 8)
+        && data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 2000
+        && data.checkedCount is int && data.checkedCount >= 0 && data.checkedCount <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNoteItem(data, userId, noteId) {
+      return data.keys().hasAll([
+          'ownerId', 'noteId', 'text', 'checked', 'rank', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'noteId', 'text', 'checked', 'rank',
+          'rating', 'meta', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.noteId is string && data.noteId == noteId && isValidId(data.noteId)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.checked is bool
+        && (!('rating' in data) || (data.rating is string && data.rating.size() <= 60))
+        && (!('meta' in data) || (data.meta is string && data.meta.size() <= 180))
+        && data.rank is int && data.rank >= 0 && data.rank <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ── /users/{userId} (PII-isolated, owner-only) ────────────────────────────
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['customLabels', 'layoutMode', 'noticeDismissed', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
+
+      // ── /users/{userId}/notes/{noteId} ────────────────────────────────────
+      match /notes/{noteId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidNote(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidNote(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'archived', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'format', 'labels', 'color', 'isWatchList', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['aiSummary', 'aiSummaryBullets', 'sources', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['format', 'labels', 'isWatchList', 'previewItems', 'itemCount', 'checkedCount', 'sources', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['content', 'format', 'previewItems', 'itemCount', 'checkedCount', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['content', 'format', 'aiSummary', 'sources', 'previewItems', 'itemCount', 'checkedCount', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && existing().ownerId == request.auth.uid;
+
+        // ── /users/{userId}/notes/{noteId}/items/{itemId} ───────────────────
+        match /items/{itemId} {
+          allow get: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(noteId)
+            && isValidId(itemId)
+            && existing().ownerId == request.auth.uid
+            && existing().noteId == noteId
+            && exists(/databases/$(database)/documents/users/$(userId)/notes/$(noteId));
+
+          allow list: if isOwner(userId)
+            && existing().ownerId == request.auth.uid
+            && existing().noteId == noteId
+            && get(/databases/$(database)/documents/users/$(userId)/notes/$(noteId)).data.ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(noteId)
+            && isValidId(itemId)
+            && isValidNoteItem(incoming(), userId, noteId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/notes/$(noteId))
+            && getAfter(/databases/$(database)/documents/users/$(userId)/notes/$(noteId)).data.ownerId == request.auth.uid;
+
+          allow update: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(noteId)
+            && isValidId(itemId)
+            && isValidNoteItem(incoming(), userId, noteId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().noteId == existing().noteId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/notes/$(noteId))
+            && get(/databases/$(database)/documents/users/$(userId)/notes/$(noteId)).data.ownerId == request.auth.uid
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['checked', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['text', 'rating', 'meta', 'rank', 'checked', 'updatedAt'])
+            );
+
+          allow delete: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(noteId)
+            && isValidId(itemId)
+            && existing().ownerId == request.auth.uid
+            && existing().noteId == noteId;
+        }
+      }
+    }
+  }
+}

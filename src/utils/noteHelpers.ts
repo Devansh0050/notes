@@ -249,6 +249,9 @@ export function formatRelativeTime(iso: string): string {
 
 export function getNotePreviewCounts(note: Note): { total: number; checked: number } {
   if (note.format === 'text') return { total: 0, checked: 0 };
+  if (typeof note.itemCount === 'number') {
+    return { total: note.itemCount, checked: note.checkedCount ?? 0 };
+  }
   const total = note.items.length;
   const checked = note.items.filter((i) => i.checked).length;
   return { total, checked };

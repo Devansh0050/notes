@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignLeft,
   Archive,
@@ -9,6 +9,7 @@ import {
   ExternalLink,
   List,
   ListPlus,
+  Loader2,
   Palette,
   Pin,
   Plus,
@@ -18,9 +19,8 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { AiMode, Note, NoteColor, NoteFormat } from '../types/notes';
+import type { AiMode, Note, NoteColor, NoteFormat, NoteListItem } from '../types/notes';
 import {
-  convertNoteFormat,
   createId,
   formatRelativeTime,
   isWatchListNote,
@@ -29,9 +29,20 @@ import {
 
 interface NoteEditorModalProps {
   note: Note | null;
+  itemsLoading: boolean;
   allLabels: string[];
   onClose: () => void;
-  onUpdate: (updated: Note) => void;
+  onUpdateStatus: (noteId: string, status: { pinned?: boolean; archived?: boolean }) => void;
+  onUpdateMetadata: (
+    noteId: string,
+    meta: Partial<Pick<Note, 'title' | 'content' | 'format' | 'labels' | 'color' | 'isWatchList'>>,
+  ) => void;
+  onDismissSummary: (noteId: string) => void;
+  onConvertFormat: (note: Note, target: NoteFormat) => void;
+  onToggleItem: (noteId: string, itemId: string) => void;
+  onAddItem: (noteId: string, item: NoteListItem) => void;
+  onUpdateItem: (noteId: string, item: NoteListItem) => void;
+  onDeleteItem: (noteId: string, itemId: string) => void;
   onRequestDelete: (note: Note) => void;
   onCopyForKeep: (note: Note, style?: 'bullets' | 'keep-checklist') => void;
   onRunAi: (note: Note, mode: AiMode) => void;
@@ -40,14 +51,25 @@ interface NoteEditorModalProps {
 
 export function NoteEditorModal({
   note,
+  itemsLoading,
   allLabels,
   onClose,
-  onUpdate,
+  onUpdateStatus,
+  onUpdateMetadata,
+  onDismissSummary,
+  onConvertFormat,
+  onToggleItem,
+  onAddItem,
+  onUpdateItem,
+  onDeleteItem,
   onRequestDelete,
   onCopyForKeep,
   onRunAi,
   onSendToWatchList,
 }: NoteEditorModalProps) {
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftContent, setDraftContent] = useState('');
+  const [itemDrafts, setItemDrafts] = useState<Record<string, string>>({});
   const [newItemText, setNewItemText] = useState('');
   const [newItemRating, setNewItemRating] = useState('');
   const [itemFilter, setItemFilter] = useState('');
@@ -56,7 +78,13 @@ export function NoteEditorModal({
   const [labelDraft, setLabelDraft] = useState('');
   const [showAiMenu, setShowAiMenu] = useState(false);
 
+  const activeNoteRef = useRef<Note | null>(null);
+  activeNoteRef.current = note;
+
   useEffect(() => {
+    setDraftTitle(note?.title ?? '');
+    setDraftContent(note?.content ?? '');
+    setItemDrafts({});
     setItemFilter('');
     setNewItemText('');
     setNewItemRating('');
@@ -65,17 +93,44 @@ export function NoteEditorModal({
     setShowAiMenu(false);
   }, [note?.id]);
 
+  // Keep draft synchronized when external snapshots arrive if unchanged locally
+  useEffect(() => {
+    if (!note) return;
+    if (document.activeElement?.getAttribute('data-editor-field') !== 'title') {
+      setDraftTitle(note.title);
+    }
+    if (document.activeElement?.getAttribute('data-editor-field') !== 'content') {
+      setDraftContent(note.content);
+    }
+  }, [note?.title, note?.content]);
+
+  const flushMetadata = () => {
+    const current = activeNoteRef.current;
+    if (!current) return;
+    const patch: Partial<Pick<Note, 'title' | 'content'>> = {};
+    if (draftTitle !== current.title) patch.title = draftTitle;
+    if (current.format === 'text' && draftContent !== current.content) patch.content = draftContent;
+    if (Object.keys(patch).length > 0) {
+      onUpdateMetadata(current.id, patch);
+    }
+  };
+
+  const handleClose = () => {
+    flushMetadata();
+    onClose();
+  };
+
   useEffect(() => {
     if (!note) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         const drawer = document.querySelector('[data-ai-drawer="true"]');
-        if (!drawer) onClose();
+        if (!drawer) handleClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [note, onClose]);
+  });
 
   const filteredItems = useMemo(() => {
     if (!note || note.format === 'text') return [];
@@ -92,46 +147,43 @@ export function NoteEditorModal({
   if (!note) return null;
 
   const palette = NOTE_COLORS[note.color] ?? NOTE_COLORS.default;
-  const isLongList = note.items.length > 14;
+  const totalCount = note.itemsLoaded ? note.items.length : (note.itemCount ?? note.items.length);
+  const isLongList = totalCount > 14;
   const watchList = isWatchListNote(note);
-
-  const patch = (partial: Partial<Note>) => {
-    onUpdate({
-      ...note,
-      ...partial,
-      updatedAt: new Date().toISOString(),
-    });
-  };
-
-  const handleFormatChange = (target: NoteFormat) => {
-    onUpdate(convertNoteFormat(note, target));
-  };
 
   const handleAddItem = () => {
     const clean = newItemText.trim();
     if (!clean) return;
     const rating = newItemRating.trim() || undefined;
-    patch({
-      items: [
-        ...note.items,
-        {
-          id: createId('item'),
-          text: clean,
-          checked: false,
-          ...(rating ? { rating } : {}),
-          rank: note.items.length + 1,
-        },
-      ],
+    onAddItem(note.id, {
+      id: createId('item'),
+      text: clean,
+      checked: false,
+      ...(rating ? { rating } : {}),
+      rank: note.items.length + 1,
     });
     setNewItemText('');
     setNewItemRating('');
+  };
+
+  const handleCommitItemText = (item: NoteListItem) => {
+    const draft = itemDrafts[item.id];
+    if (draft === undefined) return;
+    const trimmed = draft.trim();
+    setItemDrafts((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    if (!trimmed || trimmed === item.text) return;
+    onUpdateItem(note.id, { ...item, text: trimmed });
   };
 
   const handleToggleLabel = (label: string) => {
     const clean = label.trim();
     if (!clean) return;
     const exists = note.labels.includes(clean);
-    patch({
+    onUpdateMetadata(note.id, {
       labels: exists ? note.labels.filter((l) => l !== clean) : [...note.labels, clean],
       ...(clean.toLowerCase() === 'watch list' ? { isWatchList: !exists } : {}),
     });
@@ -145,9 +197,9 @@ export function NoteEditorModal({
       className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-6"
       role="dialog"
       aria-modal="true"
-      aria-label={note.title || 'Edit note'}
+      aria-label={draftTitle || 'Edit note'}
     >
-      <div className="fixed inset-0 bg-stone-900/35 backdrop-blur-[1px]" onClick={onClose} aria-hidden="true" />
+      <div className="fixed inset-0 bg-stone-900/35 backdrop-blur-[1px]" onClick={handleClose} aria-hidden="true" />
       <div
         className={`relative z-10 flex max-h-[88vh] w-full ${
           isLongList ? 'max-w-3xl' : 'max-w-2xl'
@@ -156,15 +208,17 @@ export function NoteEditorModal({
         {/* Header */}
         <div className="flex items-start gap-2 px-5 pt-4 pb-2 shrink-0">
           <input
+            data-editor-field="title"
             type="text"
-            value={note.title}
-            onChange={(e) => patch({ title: e.target.value })}
+            value={draftTitle}
+            onChange={(e) => setDraftTitle(e.target.value)}
+            onBlur={flushMetadata}
             placeholder="Title"
             className="flex-1 bg-transparent font-display text-lg font-semibold text-stone-900 placeholder:text-stone-400 focus:outline-none"
           />
           <button
             type="button"
-            onClick={() => patch({ pinned: !note.pinned })}
+            onClick={() => onUpdateStatus(note.id, { pinned: !note.pinned })}
             title={note.pinned ? 'Unpin' : 'Pin'}
             aria-label={note.pinned ? 'Unpin note' : 'Pin note'}
             className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
@@ -175,7 +229,7 @@ export function NoteEditorModal({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Close editor"
             className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-stone-400 hover:bg-stone-900/5 hover:text-stone-800 transition-colors"
           >
@@ -191,7 +245,7 @@ export function NoteEditorModal({
                 <span className="text-xs font-semibold text-amber-900">AI Summary</span>
                 <button
                   type="button"
-                  onClick={() => patch({ aiSummary: undefined, aiSummaryBullets: undefined })}
+                  onClick={() => onDismissSummary(note.id)}
                   className="text-[11px] text-stone-500 hover:text-stone-900"
                 >
                   Dismiss
@@ -215,12 +269,19 @@ export function NoteEditorModal({
 
           {note.format === 'text' ? (
             <textarea
-              value={note.content}
-              onChange={(e) => patch({ content: e.target.value })}
+              data-editor-field="content"
+              value={draftContent}
+              onChange={(e) => setDraftContent(e.target.value)}
+              onBlur={flushMetadata}
               placeholder="Write your note..."
               rows={10}
               className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-stone-800 placeholder:text-stone-400 focus:outline-none min-h-[200px]"
             />
+          ) : itemsLoading && !note.itemsLoaded ? (
+            <div className="py-12 flex items-center justify-center gap-2 text-sm text-stone-500">
+              <Loader2 className="h-4 w-4 animate-spin text-amber-600" />
+              <span>Loading list items from cloud...</span>
+            </div>
           ) : (
             <div className="space-y-2.5">
               {note.items.length > 10 && (
@@ -247,13 +308,7 @@ export function NoteEditorModal({
                     {note.format === 'checklist' ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          patch({
-                            items: note.items.map((i) =>
-                              i.id === item.id ? { ...i, checked: !i.checked } : i,
-                            ),
-                          })
-                        }
+                        onClick={() => onToggleItem(note.id, item.id)}
                         aria-label={item.checked ? 'Mark unchecked' : 'Mark checked'}
                         className={`mt-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
                           item.checked
@@ -278,14 +333,16 @@ export function NoteEditorModal({
                     <div className="flex-1 min-w-0">
                       <input
                         type="text"
-                        value={item.text}
+                        value={itemDrafts[item.id] ?? item.text}
                         onChange={(e) =>
-                          patch({
-                            items: note.items.map((i) =>
-                              i.id === item.id ? { ...i, text: e.target.value } : i,
-                            ),
-                          })
+                          setItemDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
+                        onBlur={() => handleCommitItemText(item)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            (e.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
                         className={`w-full bg-transparent text-sm leading-snug focus:outline-none ${
                           item.checked ? 'text-stone-400 line-through' : 'text-stone-800'
                         }`}
@@ -301,7 +358,7 @@ export function NoteEditorModal({
 
                     <button
                       type="button"
-                      onClick={() => patch({ items: note.items.filter((i) => i.id !== item.id) })}
+                      onClick={() => onDeleteItem(note.id, item.id)}
                       aria-label="Remove item"
                       className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-stone-400 hover:bg-stone-900/5 hover:text-stone-800 transition-opacity"
                     >
@@ -399,7 +456,10 @@ export function NoteEditorModal({
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => handleFormatChange(opt.id)}
+                    onClick={() => {
+                      flushMetadata();
+                      onConvertFormat({ ...note, title: draftTitle, content: draftContent }, opt.id);
+                    }}
                     className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                       note.format === opt.id
                         ? 'bg-white text-stone-900 shadow-2xs'
@@ -434,7 +494,7 @@ export function NoteEditorModal({
                       key={key}
                       type="button"
                       onClick={() => {
-                        patch({ color: key });
+                        onUpdateMetadata(note.id, { color: key });
                         setShowColors(false);
                       }}
                       title={NOTE_COLORS[key].label}
@@ -521,6 +581,7 @@ export function NoteEditorModal({
                   <button
                     type="button"
                     onClick={() => {
+                      flushMetadata();
                       setShowAiMenu(false);
                       onRunAi(note, 'summarize');
                     }}
@@ -531,6 +592,7 @@ export function NoteEditorModal({
                   <button
                     type="button"
                     onClick={() => {
+                      flushMetadata();
                       setShowAiMenu(false);
                       onRunAi(note, 'tasks');
                     }}
@@ -541,6 +603,7 @@ export function NoteEditorModal({
                   <button
                     type="button"
                     onClick={() => {
+                      flushMetadata();
                       setShowAiMenu(false);
                       onRunAi(note, 'curate');
                     }}
@@ -554,7 +617,7 @@ export function NoteEditorModal({
 
             <button
               type="button"
-              onClick={() => onCopyForKeep(note, note.format === 'checklist' ? 'bullets' : 'bullets')}
+              onClick={() => onCopyForKeep(note, 'bullets')}
               title="Copy formatted bullets for Google Keep"
               aria-label="Copy formatted bullets for Google Keep"
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-900/5 hover:text-stone-900"
@@ -562,7 +625,7 @@ export function NoteEditorModal({
               <Copy className="h-4 w-4" />
             </button>
 
-            {note.items.length > 0 && !watchList && (
+            {totalCount > 0 && !watchList && (
               <button
                 type="button"
                 onClick={() => onSendToWatchList(note)}
@@ -577,7 +640,7 @@ export function NoteEditorModal({
             <button
               type="button"
               onClick={() => {
-                patch({ archived: !note.archived, pinned: false });
+                onUpdateStatus(note.id, { archived: !note.archived, pinned: false });
                 onClose();
               }}
               title={note.archived ? 'Unarchive' : 'Archive'}
@@ -604,7 +667,7 @@ export function NoteEditorModal({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-lg bg-stone-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-stone-800 transition-colors whitespace-nowrap"
           >
             Done
