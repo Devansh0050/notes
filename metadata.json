@@ -1,0 +1,6 @@
+{
+  "name": "Pinmark",
+  "description": "AI-powered notes, summaries, task lists, and watch list workspace with bullet points, IMDb ratings, and Google Keep import and export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
